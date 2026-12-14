@@ -28,6 +28,9 @@ if G.AURORA_STOP then pcall(G.AURORA_STOP) end
 local Config = {
     -- targeting
     Area = "ALL",
+    PickOrder = "earning",     -- earning | rarest | nearest
+    PreferMutated = false,
+    GrabDropped = true,
     RespectGuardSpeed = true,
     SpeedSafety = 0.85,
     PreferBest = true,
@@ -35,6 +38,33 @@ local Config = {
     ChainGrab = 5,
     AutoServerHop = false,
     HopInterval = 45,
+    PauseWhenFull = true,
+    TrainWhenIdle = true,
+
+    -- defense
+    AntiHit = true,
+    AntiRagdoll = true,
+
+    -- travel
+    GlideSpeed = 120,
+    GlideHeight = 14,
+
+    -- player
+    Noclip = false,
+    InfiniteJump = false,
+    CtrlGlide = false,
+
+    -- visuals
+    EggESP = false,
+    PlayerESP = false,
+    Fullbright = false,
+
+    -- economy
+    MoneyReserve = "0",
+    ClaimRewards = true,
+    AutoUpgradeBase = true,
+    AutoTrails = false,
+    KeepMutated = true,
 
     -- base pipeline
     AutoPlace = true,
@@ -115,10 +145,13 @@ local stopping  = false
 local state     = "IDLE"
 local stats     = { eggs = 0, value = 0, trips = 0, startedAt = 0 }
 local logLines  = {}
+local carriedUid        -- declared here: movement heartbeat reads it (anti-hit gate)
 local placedUids = {}   -- uid -> true once deposited in pen
 local pendingPets = {}  -- pet uids awaiting equip
 local emptyCycles = 0
 local lastHopAt  = 0
+local lastTrainAt = 0
+local placeFails = 0
 
 -- ── small utils ───────────────────────────────────────────────────────
 local function fmt(n)
@@ -286,7 +319,6 @@ local function eggData()
 end
 
 local RATE_KEYS = { "EarningRate", "MoneyPerSecond", "Income", "Rate", "Earnings", "PerSecond", "MoneyRate" }
-local ID_KEYS   = { "Category", "EggId", "Id", "Type", "Name", "Key" }
 
 local rateMemo = {}
 local function rateFor(categoryId, depth)
@@ -807,7 +839,6 @@ local function humTweenTo(target, timeout)
         local gy = groundInfo(nextFlat)
         local y = gy and (gy + foff) or root.Position.Y
         local nextPos = Vector3.new(nextFlat.X, y, nextFlat.Z)
-        local look = CFrame.lookAt(nextPos, nextPos + dir)
 
         local legTime = legLen / math.max(speed, 10)
         local frames = math.max(1, math.ceil(legTime / (1 / 60)))
@@ -833,10 +864,54 @@ local function humTweenTo(target, timeout)
     return (flatGoal - flatNow).Magnitude <= REACH_DIST * 1.5
 end
 
+local function glideTo(target, timeout)
+    local root = hrp()
+    if not root then return false end
+    local deadline = os.clock() + (timeout or 25)
+    local speed = math.max(Config.GlideSpeed, 30)
+    local height = math.max(Config.GlideHeight, 4)
+    while os.clock() < deadline do
+        if stopping then return false end
+        root = hrp()
+        if not root then return false end
+        if Move.mode ~= "glide" then return walkTo(target, timeout) end
+        local flatNow = Vector3.new(root.Position.X, 0, root.Position.Z)
+        local flatGoal = Vector3.new(target.X, 0, target.Z)
+        local dist = (flatGoal - flatNow).Magnitude
+        if dist <= REACH_DIST * 1.5 then return true end
+        local dir = (flatGoal - flatNow).Unit
+        local gy = groundInfo(flatNow)
+        local wantedY = (gy or root.Position.Y) + height
+        local dt = RunService.Heartbeat:Wait()
+        local p = root.Position
+        local advance = math.min(speed * dt, dist)
+        local nextFlat = flatNow + dir * advance
+        local y = p.Y + math.clamp(wantedY - p.Y, -speed * dt, speed * dt)
+        local gy2 = groundInfo(nextFlat)
+        if gy2 and y < gy2 + 3 then y = gy2 + 3 end
+        local nextP = Vector3.new(nextFlat.X, y, nextFlat.Z)
+        if not writeCFrame(CFrame.lookAt(nextP, nextP + dir)) then return false end
+        if math.random() < 0.02 then task.wait(math.random() * 0.05) end
+    end
+    local flatNow = Vector3.new(root.Position.X, 0, root.Position.Z)
+    local flatGoal = Vector3.new(target.X, 0, target.Z)
+    return (flatGoal - flatNow).Magnitude <= REACH_DIST * 2
+end
+
 local function MoveTo(target, timeout)
     if not target then return false end
     timeout = timeout or 25
     local ok, res
+    if Move.mode == "glide" and not Move.degraded then
+        ok, res = pcall(glideTo, target, timeout)
+        if ok and res then return true end
+        if ok and not res then
+            Log("glide inconclusive — retrying via walk", "warn")
+            return walkTo(target, timeout)
+        end
+        registerStrike("glide engine error")
+        return walkTo(target, timeout)
+    end
     if Move.mode == "humtween" and not Move.degraded then
         ok, res = pcall(humTweenTo, target, timeout)
         if ok and res then return true end
@@ -851,15 +926,112 @@ local function MoveTo(target, timeout)
     return ok and res or false
 end
 
--- never let the game see an anchored root while we drive it
-RunService.Heartbeat:Connect(function()
-    if not running then return end
-    local root = hrp()
-    if root and root.Anchored then pcall(function() root.Anchored = false end) end
+-- ── player defense / movement extras ──────────────────────────────────
+local ctrlHeld = false
+local threat = false
+local threatAcc = 0
+
+UIS.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+        ctrlHeld = true
+    end
+end)
+UIS.InputEnded:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.LeftControl or input.KeyCode == Enum.KeyCode.RightControl then
+        ctrlHeld = false
+    end
+end)
+UIS.JumpRequest:Connect(function()
+    if Config.InfiniteJump then
+        local hum = humanoid()
+        if hum then pcall(function() hum:ChangeState(Enum.HumanoidStateType.Jumping) end) end
+    end
+end)
+
+local function scanThreat()
+    local char = Player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    local function hot(d)
+        if not d:IsA("Model") or d == char then return false end
+        local h = d:FindFirstChildOfClass("Humanoid")
+        local hr = d:FindFirstChild("HumanoidRootPart")
+        if h and hr and h.Health > 0 and h.WalkSpeed > 0
+            and not Players:GetPlayerFromCharacter(d)
+            and (hr.Position - root.Position).Magnitude < 12 then
+            return true
+        end
+        return false
+    end
+    for _, d in ipairs(workspace:GetChildren()) do
+        if hot(d) then return true end
+        if d:IsA("Folder") or d:IsA("Model") then
+            for _, c in ipairs(d:GetChildren()) do
+                if hot(c) then return true end
+            end
+        end
+    end
+    return false
+end
+
+-- one heartbeat drives: anchor guard · anti-hit · anti-ragdoll · noclip · ctrl-glide
+RunService.Heartbeat:Connect(function(dt)
+    dt = math.min(dt or 0.016, 0.1)
+    local char = Player.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+
+    if running and root then
+        if root.Anchored then pcall(function() root.Anchored = false end) end
+
+        -- threat scan is throttled: full workspace walk 3×/s max
+        threatAcc = threatAcc + dt
+        if threatAcc >= 0.3 then
+            threatAcc = 0
+            threat = carriedUid ~= nil and scanThreat() or false
+        end
+
+        if Config.AntiHit and threat and root then
+            pcall(function()
+                root.AssemblyLinearVelocity = Vector3.zero
+                root.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+
+        if Config.AntiRagdoll and hum then
+            local st = hum:GetState()
+            if st == Enum.HumanoidStateType.PlatformStanding
+                or st == Enum.HumanoidStateType.Physics then
+                pcall(function() hum:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+            end
+        end
+    end
+
+    if Config.CtrlGlide and ctrlHeld and root and hum and hum.Health > 0 then
+        local cam = workspace.CurrentCamera
+        local look = cam.CFrame.LookVector
+        local p = root.Position + look * Config.GlideSpeed * dt
+        pcall(function()
+            root.CFrame = CFrame.lookAt(p, p + look)
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.AssemblyAngularVelocity = Vector3.zero
+        end)
+    end
+
+    if Config.Noclip and char then
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") and part.CanCollide then
+                part.CanCollide = false
+            end
+        end
+    end
 end)
 
 -- ── carrying detection ────────────────────────────────────────────────
-local carriedUid = nil
+carriedUid = nil
+local activeEgg = nil
+local reclaimTries = 0
 
 local function isCarrying()
     local char = Player.Character
@@ -885,10 +1057,22 @@ local function isCarrying()
 end
 
 -- ── egg selection ─────────────────────────────────────────────────────
+local function hasMutations(egg)
+    local m = egg.mutations
+    if m == nil then return false end
+    if type(m) == "table" then return next(m) ~= nil end
+    if type(m) == "boolean" then return m end
+    if type(m) == "number" then return m > 0 end
+    if type(m) == "string" then return m ~= "" and m ~= "none" end
+    return false
+end
+
 local function pickEgg(eggs)
     local hum = humanoid()
     local mySpeed = hum and hum.WalkSpeed or 0
+    local plotPos = petAreaPos()
     local best, bestScore = nil, -1
+    local order = Config.PickOrder or "earning"
     for _, egg in ipairs(eggs) do
         if areaAllowed(egg.area) then
             local ok = true
@@ -904,11 +1088,39 @@ local function pickEgg(eggs)
                 end
             end
             if ok and egg.pos then
-                local plotPos = petAreaPos()
-                local dist = plotPos and (egg.pos - plotPos).Magnitude or 0
-                local score = Config.PreferBest and egg.value or (egg.value / math.max(dist, 50))
+                local dist = plotPos and (egg.pos - plotPos).Magnitude or 100
+                local score
+                if order == "rarest" then
+                    score = (egg.rate or egg.value) * (Config.PreferBest and 1 or 1)
+                elseif order == "nearest" then
+                    score = 100000 / math.max(dist, 50)
+                else
+                    score = Config.PreferBest and egg.value or (egg.value / math.max(dist, 50))
+                end
+                if Config.PreferMutated and hasMutations(egg) then score = score * 4 end
                 if score > bestScore then best, bestScore = egg, score end
             end
+        end
+    end
+    -- dropped eggs: on the floor, not in the snapshot
+    if not best and Config.GrabDropped then
+        local folders = eggContainer()
+        for _, folder in ipairs(folders) do
+            for _, d in ipairs(folder:GetDescendants()) do
+                if (d:IsA("Model") or d:IsA("BasePart")) and d:GetAttribute("Dropped") then
+                    local p = d:IsA("Model") and d:GetPivot().Position or d.Position
+                    local uid = d:GetAttribute("Uid") or d:GetAttribute("UUID") or d:GetAttribute("Id")
+                    if uid then
+                        best = {
+                            uid = tostring(uid), category = "dropped", scale = 1,
+                            area = "dropped", pos = p, rate = 0, value = 0,
+                            mult = 1, mutations = nil, raw = {}, ready = false,
+                        }
+                        break
+                    end
+                end
+            end
+            if best then break end
         end
     end
     return best
@@ -923,7 +1135,7 @@ local function doSteal(egg)
             res = res2
         end
         if res ~= false then
-            carriedUid = egg.uid
+            carriedUid = egg.uid; activeEgg = egg
             Log("carry claimed via remote · " .. egg.category .. " x" .. string.format("%.2f", egg.scale), "ok")
             return true
         end
@@ -949,7 +1161,7 @@ local function doSteal(egg)
         Log("prompt did not start a carry", "err")
         return false
     end
-    carriedUid = egg.uid
+    carriedUid = egg.uid; activeEgg = egg
     Log("carry claimed via prompt · " .. egg.category, "ok")
     return true
 end
@@ -969,6 +1181,23 @@ local function carryHome()
         Log("return trip timed out", "warn")
         return false
     end
+    -- dropped on the way? (guard hit, bat, trap) — grab it back
+    if isCarrying() == false then
+        local here = hrp()
+        local nearHome = here and (here.Position - pos).Magnitude < 40
+        if not nearHome and activeEgg and reclaimTries < 2 then
+            reclaimTries = reclaimTries + 1
+            Log("egg dropped — reclaiming (" .. reclaimTries .. "/2)", "warn")
+            if doSteal(activeEgg) then
+                if not MoveTo(pos + offset, 45) then return false end
+            else
+                return false
+            end
+        elseif not nearHome then
+            Log("egg lost for good", "err")
+            return false
+        end
+    end
     -- wait for server to convert carry → egg record
     for _ = 1, 20 do
         local carrying = isCarrying()
@@ -987,12 +1216,12 @@ local function carryHome()
 end
 
 local function doPlace(egg)
-    if not Config.AutoPlace then return end
+    if not Config.AutoPlace then return nil end
     local uid = egg and egg.uid or carriedUid
-    if not uid then return end
+    if not uid then return nil end
     local center = plotPart("CenterPoint")
     local pa, size = petAreaPos()
-    if not center or not pa then return end
+    if not center or not pa then return nil end
     local base = center:IsA("BasePart") and center.CFrame or center:GetPivot()
     local off = CFrame.new(
         (math.random() - 0.5) * math.max((size and size.X or 8) * 0.4, 4),
@@ -1001,10 +1230,15 @@ local function doPlace(egg)
     )
     local res = invoke("RF/EggWorld/AskPlaceEgg", { { Uid = uid, LocalCFrame = base:Inverse() * (pa.CFrame and pa.CFrame * off or base * off) } })
     if res == nil then
-        invoke("RF/EggWorld/AskPlaceEgg", { { Uid = uid, LocalCFrame = off } })
+        res = invoke("RF/EggWorld/AskPlaceEgg", { { Uid = uid, LocalCFrame = off } })
+    end
+    if res == false then
+        Log("place refused — pen may be full", "warn")
+        return false
     end
     placedUids[tostring(uid)] = true
     Log("placed egg " .. tostring(uid):sub(1, 8), "ok")
+    return true
 end
 
 local function doHatch()
@@ -1039,7 +1273,7 @@ end
 
 local function doSell()
     if not Config.AutoSell then return end
-    local res = invoke("RF/PenRoster/AskSale", { {} })
+    local res = invoke("RF/PenRoster/AskSale", { { KeepMutated = Config.KeepMutated } })
     if res ~= nil then Log("AskSale returned " .. tostring(res), "sys") end
 end
 
@@ -1049,6 +1283,7 @@ local function trainSession()
         Log("no treadmill found", "warn")
         return false
     end
+    lastTrainAt = os.clock()
     local pos = bottom:IsA("BasePart") and bottom.Position or bottom:GetPivot().Position
     state = "TRAIN"
     if not MoveTo(pos, 30) then return false end
@@ -1078,6 +1313,80 @@ local function claimOffline()
         if remote(path) then
             local res = invoke(path, { {} })
             if res then Log("offline earnings claimed", "ok"); return end
+        end
+    end
+end
+
+-- ── economy: claims, base upgrades, trails ────────────────────────────
+local function readMoney()
+    local ls = Player:FindFirstChild("leaderstats")
+    if ls then
+        for _, k in ipairs({ "Money", "Cash", "Coins", "Gold", "Bank" }) do
+            local v = ls:FindFirstChild(k)
+            if v and type(v.Value) == "number" then return v.Value end
+        end
+        for _, v in ipairs(ls:GetChildren()) do
+            if v:IsA("NumberValue") or v:IsA("IntValue") then return v.Value end
+        end
+    end
+    for _, k in ipairs({ "Money", "Cash", "Coins" }) do
+        local a = Player:GetAttribute(k)
+        if type(a) == "number" then return a end
+    end
+    return nil
+end
+
+local function reserveOk()
+    local reserve = parseAmount(Config.MoneyReserve)
+    if reserve <= 0 then return true end
+    local money = readMoney()
+    if money == nil then return true end    -- unreadable → never block the farm
+    return money > reserve
+end
+
+local CLAIM_PATHS = {
+    "RF/AwayEarnings/AskClaim", "RF/OfflineAssets/AskClaim",
+    "RF/Almanac/AskClaim", "RF/Homestead/AskIndexClaim",
+    "RF/Quests/AskClaimAll", "RF/Quests/AskClaim",
+    "RF/Rewards/AskGroup", "RF/Group/AskClaim",
+    "RF/Wheel/AskSpin", "RF/Wheel/AskFreeSpin",
+}
+
+local function doClaims()
+    if not Config.ClaimRewards then return end
+    for _, p in ipairs(CLAIM_PATHS) do
+        if stopping then return end
+        if remote(p) then
+            local res = invoke(p, { {} })
+            if res then Log("claimed · " .. p:match("[^/]+$"), "ok") end
+        end
+    end
+end
+
+local function doBaseUpgrade()
+    if not Config.AutoUpgradeBase or not reserveOk() then return end
+    local paths = {
+        "RF/Homestead/AskBaseRaise", "RF/Homestead/AskUpgrade",
+        "RF/Plots/AskBaseRaise", "RF/Homestead/AskPenRaise",
+    }
+    for _, p in ipairs(paths) do
+        if stopping then return end
+        if remote(p) then
+            local args = {}
+            if Config.MaxTreadmillPrice > 0 then args = { MaxPrice = Config.MaxTreadmillPrice } end
+            local res = invoke(p, { args })
+            if res then Log("base upgraded · " .. p:match("[^/]+$"), "ok"); return end
+        end
+    end
+end
+
+local function doTrails()
+    if not Config.AutoTrails or not reserveOk() then return end
+    for _, p in ipairs({ "RF/Trails/AskBuy", "RF/Trails/AskEquipBest", "RF/Trail/AskBuyBest" }) do
+        if stopping then return end
+        if remote(p) then
+            local res = invoke(p, { {} })
+            if res then Log("trail · " .. p:match("[^/]+$"), "ok") end
         end
     end
 end
@@ -1137,6 +1446,10 @@ local function farmCycle()
             trainSession()
             return
         end
+        if Config.TrainWhenIdle and Config.RideTreadmill and os.clock() - lastTrainAt > 60 then
+            trainSession()   -- nothing stealable right now → train while waiting
+            return
+        end
         if Config.AutoServerHop then serverHop() end
         Log("no egg passes the filter", "warn")
         task.wait(2)
@@ -1168,6 +1481,7 @@ local function farmCycle()
     end
 
     state = "STEAL"
+    reclaimTries = 0
     if not doSteal(target) then
         task.wait(1.5)
         return
@@ -1187,11 +1501,27 @@ local function farmCycle()
 
     -- 4. pen pipeline
     state = "BASE"
-    if Config.AutoPlace then doPlace(target) end
+    if Config.AutoPlace then
+        local placed = doPlace(target)
+        if placed == false then
+            placeFails = placeFails + 1
+            if Config.PauseWhenFull and placeFails >= 3 then
+                Log("pen looks full — cooling down 45s", "warn")
+                state = "PEN FULL"
+                task.wait(45)
+                placeFails = 0
+            end
+        elseif placed == true then
+            placeFails = 0
+        end
+    end
     if stats.trips % math.max(Config.TendEvery, 1) == 0 then
         doHatch()
         doEquip()
         doSell()
+        doClaims()
+        doBaseUpgrade()
+        doTrails()
     else
         doHatch()
     end
@@ -1258,8 +1588,150 @@ local function applyPerf()
     end
 end
 
+-- ── visuals ───────────────────────────────────────────────────────────
+local gui          -- declared here so espLoop can see it; table filled at GUI build
+local espRegistry = {}   -- target instance -> { hl, bb, tl }
+local ESP_TTL = 2
+
+local function tierColor(v)
+    if v >= 1e9 then return Color3.fromRGB(255, 214, 92) end
+    if v >= 1e6 then return Color3.fromRGB(196, 122, 255) end
+    if v >= 1e4 then return Color3.fromRGB(92, 178, 255) end
+    return Color3.fromRGB(126, 222, 158)
+end
+
+local function espLabel(inst, text, color)
+    local part = inst
+    if inst:IsA("Model") then
+        part = inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart")
+    end
+    if not part then return nil, nil end
+    local bb = Instance.new("BillboardGui")
+    bb.Size = UDim2.fromOffset(160, 22)
+    bb.StudsOffset = Vector3.new(0, 2.5, 0)
+    bb.AlwaysOnTop = true
+    bb.MaxDistance = 350
+    bb.Parent = part
+    local tl = Instance.new("TextLabel")
+    tl.Size = UDim2.fromScale(1, 1)
+    tl.BackgroundColor3 = Color3.fromRGB(12, 13, 17)
+    tl.BackgroundTransparency = 0.3
+    tl.Font = Enum.Font.GothamBold
+    tl.TextSize = 12
+    tl.TextColor3 = color or Theme.text
+    tl.Text = text
+    tl.Parent = bb
+    local c = Instance.new("UICorner"); c.CornerRadius = UDim.new(0, 6); c.Parent = tl
+    return bb, tl
+end
+
+local function evictEsp(inst)
+    local obj = espRegistry[inst]
+    if not obj then return end
+    if obj.hl then pcall(function() obj.hl:Destroy() end) end
+    if obj.bb then pcall(function() obj.bb:Destroy() end) end
+    espRegistry[inst] = nil
+end
+
+local function refreshESP()
+    local seen = {}
+    local myRoot = hrp()
+
+    if Config.EggESP then
+        local byUid = {}
+        if remote("RF/EggWorld/AskFieldEggSnapshot") then
+            for _, e in ipairs(snapshot()) do byUid[e.uid] = e end
+        end
+        for _, folder in ipairs(eggContainer()) do
+            for _, d in ipairs(folder:GetDescendants()) do
+                if d:IsA("Model") and d.PrimaryPart then
+                    local uid = d:GetAttribute("Uid") or d:GetAttribute("UUID") or d:GetAttribute("Id")
+                    local e = uid and byUid[tostring(uid)]
+                    seen[d] = true
+                    if not espRegistry[d] then
+                        local val = e and e.value or 0
+                        local name = e and e.category or d.Name
+                        local hl = Instance.new("Highlight")
+                        hl.FillColor = tierColor(val)
+                        hl.FillTransparency = 0.5
+                        hl.OutlineColor = Theme.accentA
+                        hl.OutlineTransparency = 0.1
+                        hl.Parent = d
+                        local bb, tl = espLabel(d, string.format("%s · %s", name, fmt(val)), tierColor(val))
+                        espRegistry[d] = { hl = hl, bb = bb, tl = tl }
+                    end
+                end
+            end
+        end
+    end
+
+    if Config.PlayerESP then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= Player and plr.Character then
+                local hr = plr.Character:FindFirstChild("HumanoidRootPart")
+                if hr then
+                    seen[plr.Character] = true
+                    local dist = myRoot and math.floor((hr.Position - myRoot.Position).Magnitude) or 0
+                    local text = string.format("%s · %dm", plr.Name, dist)
+                    local obj = espRegistry[plr.Character]
+                    if obj and obj.tl then
+                        obj.tl.Text = text
+                    elseif not obj then
+                        local bb, tl = espLabel(plr.Character, text, Theme.accentB)
+                        espRegistry[plr.Character] = { hl = nil, bb = bb, tl = tl }
+                    end
+                end
+            end
+        end
+    end
+
+    for inst in pairs(espRegistry) do
+        if not seen[inst] or not inst.Parent then evictEsp(inst) end
+    end
+end
+
+local function clearAllEsp()
+    for inst in pairs(espRegistry) do evictEsp(inst) end
+end
+
+local function espLoop()
+    while gui.root and gui.root.Parent do
+        if Config.EggESP or Config.PlayerESP then
+            local ok, err = pcall(refreshESP)
+            if not ok then Log("esp: " .. tostring(err), "warn") end
+        else
+            clearAllEsp()
+        end
+        task.wait(ESP_TTL)
+    end
+    clearAllEsp()
+end
+
+-- fullbright
+local savedLight = nil
+local function applyFullbright(on)
+    local L = game:GetService("Lighting")
+    if on and not savedLight then
+        savedLight = {
+            Brightness = L.Brightness, ClockTime = L.ClockTime,
+            FogStart = L.FogStart, FogEnd = L.FogEnd,
+            GlobalShadows = L.GlobalShadows,
+        }
+        L.Brightness = 2
+        L.ClockTime = 14
+        L.FogStart = 0
+        L.FogEnd = 1000000
+        L.GlobalShadows = false
+        Log("fullbright on", "sys")
+    elseif not on and savedLight then
+        for k, v in pairs(savedLight) do pcall(function() L[k] = v end) end
+        savedLight = nil
+        Log("fullbright off", "sys")
+    end
+end
+
 -- ── GUI ───────────────────────────────────────────────────────────────
-local gui = {}
+gui = {}
 
 local function New(class, props)
     local inst = Instance.new(class)
@@ -1655,14 +2127,18 @@ end
 -- ── build UI ──────────────────────────────────────────────────────────
 if Config.ShowUI then mkWindow() end
 
-local TABS = { "farm", "target", "move", "base" }
-local TAB_LABEL = { farm = "🥚 Farm", target = "🎯 Target", move = "🏃 Move", base = "🏠 Base" }
+local TABS = { "farm", "target", "move", "visuals", "base", "sys" }
+local TAB_LABEL = {
+    farm = "🥚 Farm", target = "🎯 Target", move = "🏃 Move",
+    visuals = "👁 Visuals", base = "🏠 Base", sys = "⚙ Sys",
+}
 local activeTab = "farm"
 
-if gui.root then
+local tabsOk, tabsErr = pcall(function()
+    if not gui.root then return end
     for i, tab in ipairs(TABS) do
         local tb = New("TextButton", {
-            Size = UDim2.fromOffset(84, 26),
+            Size = UDim2.fromOffset(80, 26),
             BackgroundColor3 = tab == activeTab and Theme.accentA or Theme.raised,
             Text = TAB_LABEL[tab],
             TextSize = 12,
@@ -1690,10 +2166,12 @@ if gui.root then
         tb:SetAttribute("IsTab", true)
         tb:SetAttribute("Tab", tab)
     end
-end
+end)
+if not tabsOk then Log("BOOT ERROR (tabs): " .. tostring(tabsErr), "err") end
 
 -- rows -----------------------------------------------------------------
-if gui.root then
+local rowsOk, rowsErr = pcall(function()
+    if not gui.root then return end
     -- farm
     local rf1 = row("farm", "Steal via remote (skips 1.2s hold)")
     addToggle(rf1, "StealViaRemote")
@@ -1723,10 +2201,18 @@ if gui.root then
     addToggle(rt5, "AutoServerHop")
     local rt6 = row("target", "Hop after N empty scans")
     addSlider(rt6, "HopInterval", 10, 120, 5, function(v) return v .. "s" end)
+    local rt7 = row("target", "Pick order")
+    addDropdown(rt7, "PickOrder", { "earning", "rarest", "nearest" })
+    local rt8 = row("target", "Prefer mutated eggs (×4 score)")
+    addToggle(rt8, "PreferMutated")
+    local rt9 = row("target", "Grab dropped eggs")
+    addToggle(rt9, "GrabDropped")
+    local rt10 = row("target", "Pause when pen is full")
+    addToggle(rt10, "PauseWhenFull")
 
     -- move
     local rm1 = row("move", "Movement mode")
-    addDropdown(rm1, "MoveMode", { "walk", "humtween" })
+    addDropdown(rm1, "MoveMode", { "walk", "humtween", "glide" })
     local rm2 = row("move", "Fallback on detection")
     addDropdown(rm2, "MoveFallback", { "walk" })
     local rm3 = row("move", "Tween speed multiplier")
@@ -1737,6 +2223,28 @@ if gui.root then
     addToggle(rm5, "AntiAFK", function(on)
         if on then startAntiAFK() else stopAntiAFK() end
     end)
+    local rm6 = row("move", "Anti-hit · hold ground near guards")
+    addToggle(rm6, "AntiHit")
+    local rm7 = row("move", "Anti-ragdoll · force get-up")
+    addToggle(rm7, "AntiRagdoll")
+    local rm8 = row("move", "Noclip")
+    addToggle(rm8, "Noclip")
+    local rm9 = row("move", "Infinite jump")
+    addToggle(rm9, "InfiniteJump")
+    local rm10 = row("move", "Ctrl + hold to glide (manual)")
+    addToggle(rm10, "CtrlGlide")
+    local rm11 = row("move", "Glide travel speed")
+    addSlider(rm11, "GlideSpeed", 40, 300, 10, function(v) return tostring(v) end)
+    local rm12 = row("move", "Glide travel height")
+    addSlider(rm12, "GlideHeight", 4, 60, 2, function(v) return v .. "s" end)
+
+    -- visuals
+    local rv1 = row("visuals", "Egg ESP · highlight + value")
+    addToggle(rv1, "EggESP")
+    local rv2 = row("visuals", "Player ESP · name + distance")
+    addToggle(rv2, "PlayerESP")
+    local rv3 = row("visuals", "Fullbright · no fog")
+    addToggle(rv3, "Fullbright", applyFullbright)
 
     -- base
     local rb1 = row("base", "Auto equip hatched pets")
@@ -1753,6 +2261,86 @@ if gui.root then
     addToggle(rb6, "PerfMode", function(on)
         if on then applyPerf() end
     end)
+    local rb7 = row("base", "Train while nothing is stealable")
+    addToggle(rb7, "TrainWhenIdle")
+    local rb8 = row("base", "Auto claim rewards · index, quest, wheel")
+    addToggle(rb8, "ClaimRewards")
+    local rb9 = row("base", "Auto upgrade base")
+    addToggle(rb9, "AutoUpgradeBase")
+    local rb10 = row("base", "Auto buy fastest trails")
+    addToggle(rb10, "AutoTrails")
+    local rb11 = row("base", "Keep mutated pets when selling")
+    addToggle(rb11, "KeepMutated")
+
+    -- money reserve: cycle presets (button, not slider — amounts jump by 10×)
+    local RESERVE_STEPS = { "0", "100k", "1m", "10m", "100m", "1b" }
+    local rbReserve = row("base", "Money reserve · upgrades skip below")
+    local reserveBtn = addButton(rbReserve, "now: " .. Config.MoneyReserve, function()
+        local idx = 1
+        for i, v in ipairs(RESERVE_STEPS) do
+            if v == Config.MoneyReserve then idx = i end
+        end
+        local nextV = RESERVE_STEPS[(idx % #RESERVE_STEPS) + 1]
+        Config.MoneyReserve = nextV
+        reserveBtn.Text = "now: " .. nextV
+    end)
+
+    -- sys
+    local rs1 = row("sys", "Copy JobId to clipboard")
+    addButton(rs1, "COPY", function()
+        if typeof(setclipboard) == "function" then
+            setclipboard(tostring(game.JobId))
+            Log("jobid copied · " .. tostring(game.JobId), "ok")
+        else
+            Log("jobid · " .. tostring(game.JobId), "sys")
+        end
+    end)
+    local rs2 = row("sys", "Rejoin this server")
+    addButton(rs2, "REJOIN", function()
+        Log("rejoining…", "sys")
+        pcall(function()
+            game:GetService("TeleportService"):TeleportToPlaceInstance(game.PlaceId, game.JobId, Player)
+        end)
+    end, Theme.warn)
+    local rs3 = row("sys", "Save current settings as profile")
+    addButton(rs3, "SAVE", function()
+        if typeof(writefile) ~= "function" then
+            Log("executor has no file api", "warn")
+            return
+        end
+        local ok, err = pcall(function()
+            writefile("aurora_profile.json", HttpService:JSONEncode(Config))
+        end)
+        Log(ok and "profile saved" or ("save failed: " .. tostring(err)), ok and "ok" or "err")
+    end)
+    local rs4 = row("sys", "Load saved profile")
+    addButton(rs4, "LOAD", function()
+        if typeof(readfile) ~= "function" then
+            Log("executor has no file api", "warn")
+            return
+        end
+        local ok, data = pcall(readfile, "aurora_profile.json")
+        if not ok then
+            Log("no profile saved", "warn")
+            return
+        end
+        local ok2, tbl = pcall(function() return HttpService:JSONDecode(data) end)
+        if ok2 and type(tbl) == "table" then
+            if _G.EggSet then _G.EggSet(tbl) end
+            Log("profile loaded", "ok")
+        else
+            Log("profile corrupt", "err")
+        end
+    end)
+    local rs5 = row("sys", "Anti-AFK (dup for easy reach)")
+    addToggle(rs5, "AntiAFK", function(on)
+        if on then startAntiAFK() else stopAntiAFK() end
+    end)
+end)
+if not rowsOk then Log("BOOT ERROR (rows): " .. tostring(rowsErr), "err") end
+if (not tabsOk or not rowsOk) and gui.stateText then
+    gui.stateText.Text = "BOOT ERR"
+    gui.stateText.TextColor3 = Theme.err
 end
 
 -- buttons --------------------------------------------------------------
@@ -1792,8 +2380,6 @@ local function buildButtons()
 end
 
 -- status + log rendering ------------------------------------------------
-local logBuilt = false
-
 local function renderLog()
     if not gui.logFrame then return end
     for _, c in ipairs(gui.logFrame:GetChildren()) do
@@ -1816,7 +2402,6 @@ local function renderLog()
     if gui.logFrame.CanvasSize.Y > 0 then
         gui.logFrame.CanvasPosition = Vector2.new(0, gui.logFrame.CanvasSize.Y)
     end
-    logBuilt = true
 end
 
 G.AURORA_APPEND_LOG = function()
@@ -1874,7 +2459,7 @@ local function wireWindow()
     gui.minBtn.MouseButton1Click:Connect(function()
         minimized = not minimized
         gui.minBtn.Text = minimized and "+" or "–"
-        local target = minimized and UDim2.fromOffset(560, 46) or UDim2.fromOffset(560, 420)
+        local target = minimized and UDim2.fromOffset(560, 46) or UDim2.fromOffset(560, 460)
         TweenService:Create(gui.root, TweenInfo.new(0.2, Enum.EasingStyle.Quad), { Size = target }):Play()
         for _, f in ipairs({ gui.content, gui.statusBar, gui.logFrame }) do
             if f then f.Visible = not minimized end
@@ -1906,24 +2491,22 @@ local function togglePause()
     refreshStatus()
 end
 
-local function ensureWalkable()
-    if Move.mode ~= "walk" then return end
-    local hum = humanoid()
-    if hum and origWalkSpeed then
-        pcall(function() hum.WalkSpeed = origWalkSpeed end)
-    end
-end
-
 local function cycleMode()
-    if Move.mode == "walk" then
-        Move.mode = "humtween"
-        Move.degraded = false
+    local order = { "walk", "humtween", "glide" }
+    local idx = 1
+    for i, m in ipairs(order) do
+        if m == Move.mode then idx = i end
+    end
+    Move.mode = order[(idx % #order) + 1]
+    Move.degraded = (Move.mode == Move.fallback)
+    if Move.mode ~= "humtween" then
+        local hum = humanoid()
+        if hum and origWalkSpeed then
+            pcall(function() hum.WalkSpeed = origWalkSpeed end)
+        end
+    else
         Move.swapped = false
         Move.strikes = 0
-    else
-        Move.mode = Move.fallback
-        Move.degraded = true
-        ensureWalkable()
     end
     Config.MoveMode = Move.mode
     Log("move mode → " .. Move.mode, "sys")
@@ -1988,11 +2571,16 @@ _G.EggStart   = startFarm
 _G.EggStop    = stopFarm
 _G.EggPause   = togglePause
 _G.EggMode    = function(m)
-    if m and (m == "walk" or m == "humtween") then
+    if m and (m == "walk" or m == "humtween" or m == "glide") then
         Move.mode = m
         Config.MoveMode = m
         Move.degraded = (m == Move.fallback)
-        ensureWalkable()
+        if m ~= "humtween" then
+            local hum = humanoid()
+            if hum and origWalkSpeed then
+                pcall(function() hum.WalkSpeed = origWalkSpeed end)
+            end
+        end
         refreshStatus()
     else
         cycleMode()
@@ -2025,46 +2613,59 @@ _G.EggRelease = function()
 end
 
 -- ── boot ──────────────────────────────────────────────────────────────
-wireWindow()
-wireHotkeys()
-buildButtons()
-if startBtn then
-    startBtn.MouseButton1Click:Connect(startFarm)
-    stopBtn.MouseButton1Click:Connect(stopFarm)
-    hopBtn.MouseButton1Click:Connect(serverHop)
-    releaseBtn.MouseButton1Click:Connect(function()
-        restoreCharacter()
-        Move.swapped = false
-        Log("character state released", "sys")
-    end)
-end
-
-if game.PlaceId ~= PLACE_ID then
-    Log("warning: running outside place " .. PLACE_ID, "warn")
-end
-
-snapshotCharacter()
-refreshStatus()
-renderLog()
-
--- live status: state chip + counters tick while the panel is open
-task.spawn(function()
-    while gui.root and gui.root.Parent do
-        refreshStatus()
-        task.wait(0.5)
+local bootOk, bootErr = pcall(function()
+    wireWindow()
+    wireHotkeys()
+    buildButtons()
+    if startBtn then
+        startBtn.MouseButton1Click:Connect(startFarm)
+        stopBtn.MouseButton1Click:Connect(stopFarm)
+        hopBtn.MouseButton1Click:Connect(serverHop)
+        releaseBtn.MouseButton1Click:Connect(function()
+            restoreCharacter()
+            Move.swapped = false
+            Log("character state released", "sys")
+        end)
     end
+
+    if game.PlaceId ~= PLACE_ID then
+        Log("warning: running outside place " .. PLACE_ID, "warn")
+    end
+
+    snapshotCharacter()
+    refreshStatus()
+    renderLog()
+
+    -- live status: state chip + counters tick while the panel is open
+    task.spawn(function()
+        while gui.root and gui.root.Parent do
+            refreshStatus()
+            task.wait(0.5)
+        end
+    end)
+
+    -- esp rebuild loop
+    task.spawn(espLoop)
+
+    if Config.ShowUI then
+        Log("panel up · F2 pause · F3 mode · F4 hide · F5 hop", "sys")
+    end
+
+    -- auto-start unless told not to
+    if userCfg.AutoStart ~= false then
+        task.defer(startFarm)
+    end
+
+    G.AURORA_RUNNING = true
 end)
 
-if Config.ShowUI then
-    Log("panel up · F2 pause · F3 mode · F4 hide · F5 hop", "sys")
+if not bootOk then
+    Log("BOOT ERROR: " .. tostring(bootErr), "err")
+    if gui.stateText then
+        gui.stateText.Text = "BOOT ERR"
+        gui.stateText.TextColor3 = Theme.err
+    end
 end
-
--- auto-start unless told not to
-if userCfg.AutoStart ~= false then
-    task.defer(startFarm)
-end
-
-G.AURORA_RUNNING = true
 
 
 
