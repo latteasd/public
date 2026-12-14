@@ -1764,7 +1764,6 @@ local function buildButtons()
         Size = UDim2.new(1, -28, 0, 26),
         Position = UDim2.fromOffset(14, 342),
         BackgroundTransparency = 1,
-        Visible = false,
         Parent = gui.root,
     })
     New("UIListLayout", {
@@ -2047,6 +2046,14 @@ end
 snapshotCharacter()
 refreshStatus()
 renderLog()
+
+-- live status: state chip + counters tick while the panel is open
+task.spawn(function()
+    while gui.root and gui.root.Parent do
+        refreshStatus()
+        task.wait(0.5)
+    end
+end)
 
 if Config.ShowUI then
     Log("panel up · F2 pause · F3 mode · F4 hide · F5 hop", "sys")
